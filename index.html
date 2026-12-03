@@ -129,7 +129,7 @@
       
       <!-- Offline / Sync Status Banner -->
       <div id="offlineBanner" class="alert alert-warning py-1 px-2 mb-2 small d-none justify-content-between align-items-center">
-        <span>📡 <strong>Offline Mode</strong> — Working from cached data</span>
+        <span>📡 <strong>Offline Mode</strong> — Ready for any date</span>
       </div>
       <div id="syncBanner" class="alert alert-info py-1 px-2 mb-2 small d-none justify-content-between align-items-center">
         <span>🔄 <strong><span id="pendingSyncCount">0</span> update(s)</strong> waiting to sync</span>
@@ -321,12 +321,12 @@
     // =========================================================================
     // REPLACE THIS WITH YOUR DEPLOYED GOOGLE APPS SCRIPT WEB APP URL (/exec)
     // =========================================================================
-    const API_URL = 'https://script.google.com/macros/s/AKfycbw_MYIwqYnx9VCHF7WaB4lQ_u27ucj-UHRRR6Dz-v4dOSHXpSR0lZcg7H5bbRuw540k/exec';
+    const API_URL = 'YOUR_APPS_SCRIPT_WEB_APP_URL_HERE';
 
     let studentData = [];
-    let currentTargetColIndex = -1;
     const statusLabels = { 'P': 'Present', 'X': 'Absent' };
     const statusClasses = { 'P': 'btn-present', 'X': 'btn-absent' };
+    const DEFAULT_MONTHS = ['June', 'July', 'August', 'September', 'October', 'November', 'December', 'January', 'February', 'March', 'April', 'May'];
 
     let summaryModalObj, absentQuickModalObj, attentionQuickModalObj, successModalObj, errorModalObj, toastObj;
 
@@ -398,7 +398,7 @@
       if (cached) {
         populateSections(JSON.parse(cached));
       } else {
-        showError('Offline and no cached sections found. Connect to the internet once to sync sections.');
+        showError('No cached sections found yet. Connect to the internet once to sync your section list.');
       }
     }
 
@@ -441,18 +441,15 @@
 
       if (!months) {
         const cached = localStorage.getItem(cacheKey);
-        if (cached) months = JSON.parse(cached);
+        // Fall back to standard school months if offline so user can pick ANY month
+        months = cached ? JSON.parse(cached) : DEFAULT_MONTHS;
       }
 
-      if (months) {
-        monthSelect.innerHTML = '<option value="">-- Choose Month --</option>';
-        months.forEach(m => {
-          monthSelect.innerHTML += `<option value="${m}">${m}</option>`;
-        });
-        monthSelect.disabled = false;
-      } else {
-        showError('No cached months available for this section while offline.');
-      }
+      monthSelect.innerHTML = '<option value="">-- Choose Month --</option>';
+      months.forEach(m => {
+        monthSelect.innerHTML += `<option value="${m}">${m}</option>`;
+      });
+      monthSelect.disabled = false;
     }
 
     function onMonthChange() {
@@ -519,46 +516,69 @@
       document.getElementById('loadingSubtitle').innerText = 'Fetching student roster & monthly absences';
       document.getElementById('loadingOverlay').classList.remove('d-none');
 
-      const cacheKey = `sf2_roster_${fileId}_${monthName}_${selectedDateStr}`;
-      let result = null;
-      let loadedFromCache = false;
+      const dateCacheKey = `sf2_roster_${fileId}_${monthName}_${selectedDateStr}`;
+      const masterSectionKey = `sf2_master_roster_${fileId}`;
+      let studentsResult = null;
+      let loadMode = 'online';
 
+      // 1. Try fetching exact date live if online
       if (navigator.onLine) {
         try {
           const url = `${API_URL}?action=getRoster&fileId=${encodeURIComponent(fileId)}&monthName=${encodeURIComponent(monthName)}&dateStr=${encodeURIComponent(selectedDateStr)}`;
           const res = await fetch(url);
           const json = await res.json();
           if (!json.success) throw new Error(json.error);
-          result = json.data;
-          localStorage.setItem(cacheKey, JSON.stringify(result));
+          
+          studentsResult = json.data.students;
+          // Save both date-specific cache AND master section student list
+          localStorage.setItem(dateCacheKey, JSON.stringify(studentsResult));
+          localStorage.setItem(masterSectionKey, JSON.stringify(studentsResult.map(s => ({
+            rowIndex: s.rowIndex,
+            name: s.name,
+            otherAbsences: (s.otherAbsences || 0) + (s.status === 'X' ? 1 : 0)
+          }))));
         } catch (err) {
-          // If the sheet explicitly threw a "not marked as a class day" error, show it directly
           if (err.message && err.message.includes('not marked as a class day')) {
             document.getElementById('loadingOverlay').classList.add('d-none');
             showError(err.message);
             return;
           }
-          console.warn('Online roster fetch failed, checking cache:', err);
+          console.warn('Online roster fetch failed, checking offline caches:', err);
         }
       }
 
-      if (!result) {
-        const cached = localStorage.getItem(cacheKey);
-        if (cached) {
-          result = JSON.parse(cached);
-          loadedFromCache = true;
+      // 2. Offline Fallback A: Check if this specific date was previously edited/cached
+      if (!studentsResult) {
+        const cachedDate = localStorage.getItem(dateCacheKey);
+        if (cachedDate) {
+          studentsResult = JSON.parse(cachedDate);
+          loadMode = 'cached-date';
+        }
+      }
+
+      // 3. Offline Fallback B: Build a fresh roster for ANY new date using the section's master student list
+      if (!studentsResult) {
+        const masterRoster = localStorage.getItem(masterSectionKey);
+        if (masterRoster) {
+          const parsedMaster = JSON.parse(masterRoster);
+          studentsResult = parsedMaster.map(s => ({
+            rowIndex: s.rowIndex,
+            name: s.name,
+            status: 'P', // Default everyone to Present for the new offline date
+            otherAbsences: s.otherAbsences || 0
+          }));
+          loadMode = 'offline-new-date';
         }
       }
 
       document.getElementById('loadingOverlay').classList.add('d-none');
 
-      if (!result) {
-        showError('Offline and this date has not been cached yet. Load it once while online to use offline.');
+      if (!studentsResult) {
+        showError('No student list cached for this section yet. Load any date for this section once while online to enable offline attendance for all dates.');
         return;
       }
 
-      studentData = result.students;
-      currentTargetColIndex = result.colIndex;
+      studentData = studentsResult;
 
       renderStudentTable();
       updateLiveCounters();
@@ -570,9 +590,14 @@
       const formattedDate = new Date(selectedDateStr).toLocaleDateString('en-US', {
         weekday: 'short', month: 'short', day: '2-digit', year: 'numeric'
       });
-      document.getElementById('toastMessage').innerText = loadedFromCache
-        ? `Loaded cached roster for ${formattedDate} (Offline)`
-        : `Roster loaded for ${formattedDate}!`;
+
+      if (loadMode === 'offline-new-date') {
+        document.getElementById('toastMessage').innerText = `New offline sheet ready for ${formattedDate}!`;
+      } else if (loadMode === 'cached-date') {
+        document.getElementById('toastMessage').innerText = `Loaded saved offline data for ${formattedDate}`;
+      } else {
+        document.getElementById('toastMessage').innerText = `Roster loaded for ${formattedDate}!`;
+      }
       toastObj.show();
     }
 
@@ -727,19 +752,15 @@
       confirmBtn.disabled = true;
       confirmBtn.innerText = "Saving...";
 
-      // Always update local cache immediately so offline reloads reflect changes
-      const cacheKey = `sf2_roster_${fileId}_${monthName}_${dateStr}`;
-      localStorage.setItem(cacheKey, JSON.stringify({
-        colIndex: currentTargetColIndex,
-        students: studentData
-      }));
+      // Always save this date's entries locally so offline reloads show your edits
+      const dateCacheKey = `sf2_roster_${fileId}_${monthName}_${dateStr}`;
+      localStorage.setItem(dateCacheKey, JSON.stringify(studentData));
 
       const payload = {
         action: 'saveAttendance',
         fileId: fileId,
         monthName: monthName,
         dateStr: dateStr,
-        colIndex: currentTargetColIndex,
         records: studentData
       };
 
@@ -763,11 +784,19 @@
           successModalObj.show();
           return;
         } catch (err) {
+          // If the sheet rejected the date (e.g. weekend/holiday not in F6:AD6), show the exact error
+          if (err.message && err.message.includes('not marked as a class day')) {
+            confirmBtn.disabled = false;
+            confirmBtn.innerText = "Final Save";
+            summaryModalObj.hide();
+            showError(err.message);
+            return;
+          }
           console.warn('Online save failed, queuing offline:', err);
         }
       }
 
-      // Offline fallback: Queue for later sync
+      // Offline fallback: Queue for automatic sync when online
       queueOfflineUpdate(payload);
       confirmBtn.disabled = false;
       confirmBtn.innerText = "Final Save";
@@ -775,13 +804,12 @@
 
       document.getElementById('successIcon').innerText = '💾';
       document.getElementById('successTitle').innerText = 'Saved Offline!';
-      document.getElementById('successMessageText').innerText = 'No internet connection. Your attendance has been saved locally and will automatically sync to Google Sheets once you are back online.';
+      document.getElementById('successMessageText').innerText = 'Your attendance for this date is saved locally and will automatically sync to Google Sheets once you are back online.';
       successModalObj.show();
     }
 
     function queueOfflineUpdate(payload) {
       const queue = JSON.parse(localStorage.getItem('sf2_offline_queue') || '[]');
-      // Replace existing queued item for the exact same file + month + date if present
       const existingIdx = queue.findIndex(q =>
         q.fileId === payload.fileId &&
         q.monthName === payload.monthName &&
